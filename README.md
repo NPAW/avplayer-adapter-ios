@@ -159,6 +159,28 @@ self.plugin.removeAdsAdapter()
 [self.plugin removeAdsAdapter];
 ```
 
+### HLS Interstitials (SGAI): YBAVPlayerInterstitialAdsAdapter
+
+When the stream schedules HLS Interstitials (`EXT-X-DATERANGE` with `CLASS="com.apple.hls.interstitial"`, for example server-guided ad insertion), AVPlayer plays them on its own interstitial player. From 6.7.6 `YBAVPlayerAdapter` does not report buffers or seeks of the content while an interstitial is playing, with no change in the integration.
+
+To also report each interstitial as an ad break and each of its assets as an ad, set `YBAVPlayerInterstitialAdsAdapter` as the ads adapter. It takes the same player as the content adapter and needs iOS 15, tvOS 15 or macOS 12; on older systems it reports nothing.
+
+#### Swift
+
+```swift
+self.plugin.adapter = YBAVPlayerAdapterSwiftTranformer.transform(from: YBAVPlayerAdapter(player: player))
+self.plugin.adsAdapter = YBAVPlayerInterstitialAdsAdapter(player: player)
+```
+
+#### Obj-C
+
+```objectivec
+[self.plugin setAdapter:[[YBAVPlayerAdapter alloc] initWithPlayer:player]];
+[self.plugin setAdsAdapter:[[YBAVPlayerInterstitialAdsAdapter alloc] initWithPlayer:player]];
+```
+
+The ads adapter stays set for the whole view. As with any other ads adapter of this plugin, the content is reported as paused during the ad break.
+
 ### YBAVPlayerStreamrootAdapter
 
 To install with pods

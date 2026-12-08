@@ -1,0 +1,1 @@
+../../../YouboraAVPlayerAdapter/YBAVPlayerInterstitialAdsAdapter.h

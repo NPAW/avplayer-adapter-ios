@@ -11,7 +11,7 @@
 #import <YouboraLib/YouboraLib-Swift.h>
 
 // Constants
-#define PLUGIN_VERSION_DEF "6.7.5"
+#define PLUGIN_VERSION_DEF "6.7.6"
 #define PLUGIN_NAME_DEF "AVPlayer"
 
 #if TARGET_OS_TV==1
@@ -24,6 +24,9 @@
 #define PLUGIN_VERSION @PLUGIN_VERSION_DEF "-" PLUGIN_NAME_DEF "-" PLUGIN_PLATFORM_DEF
 
 #define MONITOR_INTERVAL 800
+
+// A buffer younger than this when an interstitial starts is the playhead stopping for the interstitial, not a stall
+#define INTERSTITIAL_BUFFER_DISCARD_MS 2000
 
 // For AVPlayer
 @import AVFoundation;
@@ -57,6 +60,10 @@
 @property (nonatomic, assign) double lastRenditionBitrate;
 
 @property (nonatomic, assign) BOOL shouldPause;
+
+/// Monitor of the HLS Interstitials (SGAI) scheduled on the player. It is an
+/// AVPlayerInterstitialEventMonitor, typed as id because the class needs iOS 15, tvOS 15 or macOS 12.
+@property (nonatomic, strong) id interstitialEventMonitor;
 
 @end
 
@@ -112,6 +119,14 @@ bool firstSeek;
         [nc addObserver:self selector:@selector(itemDidFinishPlaying:) name:AVPlayerItemDidPlayToEndTimeNotification object:nil];
         [nc addObserver:self selector:@selector(itemFailedToPlayToEndTime:) name:AVPlayerItemFailedToPlayToEndTimeNotification object:nil];
         
+        // HLS Interstitials: know when the player is playing an interstitial instead of the content
+        if (@available(macOS 12.0, iOS 15.0, tvOS 15.0, *)) {
+            if ([avplayer isKindOfClass:[AVPlayer class]]) {
+                self.interstitialEventMonitor = [AVPlayerInterstitialEventMonitor interstitialEventMonitorWithPrimaryPlayer:avplayer];
+                [nc addObserver:self selector:@selector(interstitialCurrentEventDidChange:) name:AVPlayerInterstitialEventMonitorCurrentEventDidChangeNotification object:self.interstitialEventMonitor];
+            }
+        }
+        
     } @catch (NSException *exception) {
         [YBLog logException:exception];
     }
@@ -138,6 +153,13 @@ bool firstSeek;
         //[nc removeObserver:self];
         [nc removeObserver:self name:AVPlayerItemDidPlayToEndTimeNotification object:nil];
         [nc removeObserver:self name:AVPlayerItemFailedToPlayToEndTimeNotification object:nil];
+        
+        if (@available(macOS 12.0, iOS 15.0, tvOS 15.0, *)) {
+            if (self.interstitialEventMonitor != nil) {
+                [nc removeObserver:self name:AVPlayerInterstitialEventMonitorCurrentEventDidChangeNotification object:self.interstitialEventMonitor];
+                self.interstitialEventMonitor = nil;
+            }
+        }
 
         // This will send /stop if necessary, stop timers and set the player to nil
         [super unregisterListeners];
@@ -176,6 +198,12 @@ bool firstSeek;
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (strongSelf) {
                 double currentPlayhead = CMTimeGetSeconds(time);
+                
+                if ([strongSelf isPlayingInterstitial]) {
+                    // The content playhead is moved by the player around an interstitial, it is not a seek
+                    strongSelf.lastPlayhead = currentPlayhead;
+                    return;
+                }
                 
                 if (strongSelf.lastPlayhead != 0) {
                     double distance = ABS(strongSelf.lastPlayhead - currentPlayhead);
@@ -243,7 +271,11 @@ bool firstSeek;
                 // We have to check that currentItem is not nil
                 // If the player is sent a "play" message, but has no currentItem loaded
                 // it will still set the rate to 0
-                if (player.currentItem != nil) {
+                if ([self isPlayingInterstitial]) {
+                    // A pause or resume during an interstitial acts on the interstitial, the content is not playing.
+                    // If the player is still paused when the interstitial ends, the pause is reported then.
+                    [YBLog debug:@"Rate change during an interstitial, not reported as a content pause or resume"];
+                } else if (player.currentItem != nil) {
                     if ([newRate isEqualToNumber:@0]) {
                         NSNumber *playhead = [self getPlayhead];
                         NSNumber *duration = [self getDuration];
@@ -417,6 +449,74 @@ bool firstSeek;
     } @catch (NSException *exception) {
         [YBLog logException:exception];
     }
+}
+
+#pragma mark - HLS Interstitials
+
+/// YES while the player is playing an HLS interstitial (for example an SGAI ad break) instead of the content.
+/// During an interstitial the content player waits with its playhead frozen, and the player moves that
+/// playhead to the resume point on its own. Neither of them is a buffer or a seek of the content.
+- (BOOL) isPlayingInterstitial {
+    if (@available(macOS 12.0, iOS 15.0, tvOS 15.0, *)) {
+        AVPlayerInterstitialEventMonitor * interstitialMonitor = self.interstitialEventMonitor;
+        return interstitialMonitor != nil && interstitialMonitor.currentEvent != nil;
+    }
+    return NO;
+}
+
+- (void) interstitialCurrentEventDidChange:(NSNotification *) notification {
+    @try {
+        if (notification.object != self.interstitialEventMonitor) {
+            return;
+        }
+        if ([self isPlayingInterstitial]) {
+            [YBLog debug:@"AVPlayer interstitial started, buffer and seek detection suspended"];
+            // A buffer or seek that was open when the interstitial started ends here, it must not last the whole break
+            if (self.flags.seeking) {
+                [self fireSeekEnd];
+            }
+            if (self.flags.buffering) {
+                if ([self.chronos.buffer getDeltaTime:false] < INTERSTITIAL_BUFFER_DISCARD_MS) {
+                    // The content playhead stops at the start of the interstitial slightly before the player
+                    // reports the interstitial, and the playhead monitor can take that for a buffer. Drop it.
+                    [YBLog debug:@"Discarding the buffer opened right before the interstitial"];
+                    self.flags.buffering = false;
+                    [self.chronos.buffer reset];
+                } else {
+                    [self fireBufferEnd];
+                }
+            }
+        } else {
+            [YBLog debug:@"AVPlayer interstitial ended, buffer and seek detection resumed"];
+            // The content resumes at a different playhead: do not compare it with the one from before the interstitial
+            self.lastPlayhead = 0;
+            [self.monitor skipNextTick];
+            [self firePauseIfPausedAfterInterstitial];
+        }
+    } @catch (NSException *exception) {
+        [YBLog logException:exception];
+    }
+}
+
+- (void) firePauseIfPausedAfterInterstitial {
+    AVPlayer * player = self.player;
+    if (player.rate == 0 && self.flags.joined && !self.flags.paused && ![self isPlayingInterstitial]) {
+        [self firePause];
+    }
+}
+
+- (void) fireBufferBegin:(NSDictionary<NSString *,NSString *> *)params convertFromSeek:(bool)convertFromSeek {
+    if ([self isPlayingInterstitial]) {
+        return;
+    }
+    [super fireBufferBegin:params convertFromSeek:convertFromSeek];
+}
+
+- (void) fireSeekBegin:(NSDictionary<NSString *,NSString *> *)params convertFromBuffer:(bool)convertFromBuffer {
+    if ([self isPlayingInterstitial]) {
+        return;
+    }
+    [super fireSeekBegin:params convertFromBuffer:convertFromBuffer];
 }
 
 - (void) sendError:(NSError *) error {

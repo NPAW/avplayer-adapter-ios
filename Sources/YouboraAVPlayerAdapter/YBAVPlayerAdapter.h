@@ -27,4 +27,8 @@
 
 - (void) addFatalErrors:(NSMutableArray*) fatalErrors;
 
+/// Reports the content pause if the player is paused once an HLS interstitial has ended. Called by the adapter itself
+/// and by YBAVPlayerInterstitialAdsAdapter after it closes the ad break.
+- (void) firePauseIfPausedAfterInterstitial;
+
 @end

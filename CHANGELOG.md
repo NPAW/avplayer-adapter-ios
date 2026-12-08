@@ -1,3 +1,10 @@
+## [6.7.6] - 2026-12-08
+### Added
+- `YBAVPlayerInterstitialAdsAdapter`: ads adapter for HLS Interstitials (for example SGAI). Set as `plugin.adsAdapter` with the content player, it reports each interstitial as an ad break and each of its assets as an ad (start, join, quartiles, pause, resume, buffer, stop, error). Needs iOS 15, tvOS 15 or macOS 12.
+
+### Fixed
+- HLS Interstitials (for example SGAI ad breaks): a false `seek` and a false `bufferUnderrun` were reported at the end of each interstitial. While an interstitial is playing (iOS 15, tvOS 15 and macOS 12 or later) the adapter no longer reports buffers or seeks of the content.
+
 ## [6.7.5] - 2026-01-02
 ### Fixed
 - Prevent crash when adding boundary time observers with nil player/currentItem/asset or invalid/empty boundary times.
