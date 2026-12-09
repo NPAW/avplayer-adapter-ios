@@ -26,6 +26,14 @@
 #define PLUGIN_NAME @PLUGIN_NAME_DEF "-" PLUGIN_PLATFORM_DEF
 #define PLUGIN_VERSION @PLUGIN_VERSION_DEF "-" PLUGIN_NAME_DEF "-" PLUGIN_PLATFORM_DEF
 
+/// Implemented by YBAVPlayerAdapter, not part of its public interface
+@interface YBAVPlayerAdapter (Interstitials)
+
+/// Reports the content pause if the player is paused once an HLS interstitial has ended
+- (void) firePauseIfPausedAfterInterstitial;
+
+@end
+
 @interface YBAVPlayerInterstitialAdsAdapter()
 
 /// AVPlayerInterstitialEventMonitor of the content player, typed as id because the class needs iOS 15, tvOS 15 or macOS 12

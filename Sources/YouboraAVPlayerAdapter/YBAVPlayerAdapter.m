@@ -7,6 +7,7 @@
 //
 
 #import "YBAVPlayerAdapter.h"
+#import "YBAVPlayerInterstitialAdsAdapter.h"
 #import <TargetConditionals.h>
 #import <YouboraLib/YouboraLib-Swift.h>
 
@@ -24,9 +25,6 @@
 #define PLUGIN_VERSION @PLUGIN_VERSION_DEF "-" PLUGIN_NAME_DEF "-" PLUGIN_PLATFORM_DEF
 
 #define MONITOR_INTERVAL 800
-
-// A buffer younger than this when an interstitial starts is the playhead stopping for the interstitial, not a stall
-#define INTERSTITIAL_BUFFER_DISCARD_MS 2000
 
 // For AVPlayer
 @import AVFoundation;
@@ -64,6 +62,10 @@
 /// Monitor of the HLS Interstitials (SGAI) scheduled on the player. It is an
 /// AVPlayerInterstitialEventMonitor, typed as id because the class needs iOS 15, tvOS 15 or macOS 12.
 @property (nonatomic, strong) id interstitialEventMonitor;
+
+/// Set when an interstitial ends: from then on a waiting reason of AVPlayerWaitingDuringInterstitialEventReason no
+/// longer means one plays. AVPlayer can keep that reason while the content player waits for data after the event.
+@property (nonatomic, assign) BOOL interstitialEnded;
 
 @end
 
@@ -271,10 +273,10 @@ bool firstSeek;
                 // We have to check that currentItem is not nil
                 // If the player is sent a "play" message, but has no currentItem loaded
                 // it will still set the rate to 0
-                if ([self isPlayingInterstitial]) {
-                    // A pause or resume during an interstitial acts on the interstitial, the content is not playing.
-                    // If the player is still paused when the interstitial ends, the pause is reported then.
-                    [YBLog debug:@"Rate change during an interstitial, not reported as a content pause or resume"];
+                if ([self isInterstitialReportedAsAdBreak]) {
+                    // The ads adapter reports this pause or resume on the ad. If the player is still paused when the
+                    // ad break closes, the content pause is reported then.
+                    [YBLog debug:@"Rate change during an interstitial reported as an ad break, not reported on the content"];
                 } else if (player.currentItem != nil) {
                     if ([newRate isEqualToNumber:@0]) {
                         NSNumber *playhead = [self getPlayhead];
@@ -459,9 +461,23 @@ bool firstSeek;
 - (BOOL) isPlayingInterstitial {
     if (@available(macOS 12.0, iOS 15.0, tvOS 15.0, *)) {
         AVPlayerInterstitialEventMonitor * interstitialMonitor = self.interstitialEventMonitor;
-        return interstitialMonitor != nil && interstitialMonitor.currentEvent != nil;
+        if (interstitialMonitor == nil) {
+            return NO;
+        }
+        if (interstitialMonitor.currentEvent != nil) {
+            return YES;
+        }
+        // The content player starts waiting for the interstitial a moment before the monitor reports it
+        AVPlayer * player = self.player;
+        return !self.interstitialEnded && [player.reasonForWaitingToPlay isEqualToString:AVPlayerWaitingDuringInterstitialEventReason];
     }
     return NO;
+}
+
+/// YES while the interstitial ads adapter reports the interstitial as an ad break. A pause or resume then acts on
+/// the ad, and the content pause is the ad break's.
+- (BOOL) isInterstitialReportedAsAdBreak {
+    return [self isPlayingInterstitial] && [self.plugin.adsAdapter isKindOfClass:[YBAVPlayerInterstitialAdsAdapter class]];
 }
 
 - (void) interstitialCurrentEventDidChange:(NSNotification *) notification {
@@ -469,22 +485,19 @@ bool firstSeek;
         if (notification.object != self.interstitialEventMonitor) {
             return;
         }
-        if ([self isPlayingInterstitial]) {
+        BOOL playing = NO;
+        if (@available(macOS 12.0, iOS 15.0, tvOS 15.0, *)) {
+            playing = ((AVPlayerInterstitialEventMonitor *) self.interstitialEventMonitor).currentEvent != nil;
+        }
+        self.interstitialEnded = !playing;
+        if (playing) {
             [YBLog debug:@"AVPlayer interstitial started, buffer and seek detection suspended"];
             // A buffer or seek that was open when the interstitial started ends here, it must not last the whole break
             if (self.flags.seeking) {
                 [self fireSeekEnd];
             }
             if (self.flags.buffering) {
-                if ([self.chronos.buffer getDeltaTime:false] < INTERSTITIAL_BUFFER_DISCARD_MS) {
-                    // The content playhead stops at the start of the interstitial slightly before the player
-                    // reports the interstitial, and the playhead monitor can take that for a buffer. Drop it.
-                    [YBLog debug:@"Discarding the buffer opened right before the interstitial"];
-                    self.flags.buffering = false;
-                    [self.chronos.buffer reset];
-                } else {
-                    [self fireBufferEnd];
-                }
+                [self fireBufferEnd];
             }
         } else {
             [YBLog debug:@"AVPlayer interstitial ended, buffer and seek detection resumed"];
