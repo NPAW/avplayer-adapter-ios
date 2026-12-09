@@ -7,7 +7,6 @@
 //
 
 #import "YBAVPlayerAdapter.h"
-#import "YBAVPlayerInterstitialAdsAdapter.h"
 #import <TargetConditionals.h>
 #import <YouboraLib/YouboraLib-Swift.h>
 
@@ -273,11 +272,7 @@ bool firstSeek;
                 // We have to check that currentItem is not nil
                 // If the player is sent a "play" message, but has no currentItem loaded
                 // it will still set the rate to 0
-                if ([self isInterstitialReportedAsAdBreak]) {
-                    // The ads adapter reports this pause or resume on the ad. If the player is still paused when the
-                    // ad break closes, the content pause is reported then.
-                    [YBLog debug:@"Rate change during an interstitial reported as an ad break, not reported on the content"];
-                } else if (player.currentItem != nil) {
+                if (player.currentItem != nil) {
                     if ([newRate isEqualToNumber:@0]) {
                         NSNumber *playhead = [self getPlayhead];
                         NSNumber *duration = [self getDuration];
@@ -472,12 +467,6 @@ bool firstSeek;
         return !self.interstitialEnded && [player.reasonForWaitingToPlay isEqualToString:AVPlayerWaitingDuringInterstitialEventReason];
     }
     return NO;
-}
-
-/// YES while the interstitial ads adapter reports the interstitial as an ad break. A pause or resume then acts on
-/// the ad, and the content pause is the ad break's.
-- (BOOL) isInterstitialReportedAsAdBreak {
-    return [self isPlayingInterstitial] && [self.plugin.adsAdapter isKindOfClass:[YBAVPlayerInterstitialAdsAdapter class]];
 }
 
 - (void) interstitialCurrentEventDidChange:(NSNotification *) notification {

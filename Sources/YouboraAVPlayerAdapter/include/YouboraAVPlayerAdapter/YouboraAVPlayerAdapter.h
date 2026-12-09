@@ -11,7 +11,6 @@
 
 #include "YBAVPlayerAdapter.h"
 #include "YBAVPlayerAdsAdapter.h"
-#include "YBAVPlayerInterstitialAdsAdapter.h"
 #include "YBAVPlayerAdapterTranformer.h"
 
 #endif /* Header_h */
