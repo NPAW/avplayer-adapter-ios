@@ -11,7 +11,7 @@
 #import <YouboraLib/YouboraLib-Swift.h>
 
 // Constants
-#define PLUGIN_VERSION_DEF "6.7.5"
+#define PLUGIN_VERSION_DEF "6.7.6"
 #define PLUGIN_NAME_DEF "AVPlayer"
 
 #if TARGET_OS_TV==1
@@ -57,6 +57,14 @@
 @property (nonatomic, assign) double lastRenditionBitrate;
 
 @property (nonatomic, assign) BOOL shouldPause;
+
+/// Monitor of the HLS Interstitials (SGAI) scheduled on the player. It is an
+/// AVPlayerInterstitialEventMonitor, typed as id because the class needs iOS 15, tvOS 15 or macOS 12.
+@property (nonatomic, strong) id interstitialEventMonitor;
+
+/// Set when an interstitial ends: from then on a waiting reason of AVPlayerWaitingDuringInterstitialEventReason no
+/// longer means one plays. AVPlayer can keep that reason while the content player waits for data after the event.
+@property (nonatomic, assign) BOOL interstitialEnded;
 
 @end
 
@@ -112,6 +120,14 @@ bool firstSeek;
         [nc addObserver:self selector:@selector(itemDidFinishPlaying:) name:AVPlayerItemDidPlayToEndTimeNotification object:nil];
         [nc addObserver:self selector:@selector(itemFailedToPlayToEndTime:) name:AVPlayerItemFailedToPlayToEndTimeNotification object:nil];
         
+        // HLS Interstitials: know when the player is playing an interstitial instead of the content
+        if (@available(macOS 12.0, iOS 15.0, tvOS 15.0, *)) {
+            if ([avplayer isKindOfClass:[AVPlayer class]]) {
+                self.interstitialEventMonitor = [AVPlayerInterstitialEventMonitor interstitialEventMonitorWithPrimaryPlayer:avplayer];
+                [nc addObserver:self selector:@selector(interstitialCurrentEventDidChange:) name:AVPlayerInterstitialEventMonitorCurrentEventDidChangeNotification object:self.interstitialEventMonitor];
+            }
+        }
+        
     } @catch (NSException *exception) {
         [YBLog logException:exception];
     }
@@ -138,6 +154,13 @@ bool firstSeek;
         //[nc removeObserver:self];
         [nc removeObserver:self name:AVPlayerItemDidPlayToEndTimeNotification object:nil];
         [nc removeObserver:self name:AVPlayerItemFailedToPlayToEndTimeNotification object:nil];
+        
+        if (@available(macOS 12.0, iOS 15.0, tvOS 15.0, *)) {
+            if (self.interstitialEventMonitor != nil) {
+                [nc removeObserver:self name:AVPlayerInterstitialEventMonitorCurrentEventDidChangeNotification object:self.interstitialEventMonitor];
+                self.interstitialEventMonitor = nil;
+            }
+        }
 
         // This will send /stop if necessary, stop timers and set the player to nil
         [super unregisterListeners];
@@ -176,6 +199,12 @@ bool firstSeek;
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (strongSelf) {
                 double currentPlayhead = CMTimeGetSeconds(time);
+                
+                if ([strongSelf isPlayingInterstitial]) {
+                    // The content playhead is moved by the player around an interstitial, it is not a seek
+                    strongSelf.lastPlayhead = currentPlayhead;
+                    return;
+                }
                 
                 if (strongSelf.lastPlayhead != 0) {
                     double distance = ABS(strongSelf.lastPlayhead - currentPlayhead);
@@ -417,6 +446,79 @@ bool firstSeek;
     } @catch (NSException *exception) {
         [YBLog logException:exception];
     }
+}
+
+#pragma mark - HLS Interstitials
+
+/// YES while the player is playing an HLS interstitial (for example an SGAI ad break) instead of the content.
+/// During an interstitial the content player waits with its playhead frozen, and the player moves that
+/// playhead to the resume point on its own. Neither of them is a buffer or a seek of the content.
+- (BOOL) isPlayingInterstitial {
+    if (@available(macOS 12.0, iOS 15.0, tvOS 15.0, *)) {
+        AVPlayerInterstitialEventMonitor * interstitialMonitor = self.interstitialEventMonitor;
+        if (interstitialMonitor == nil) {
+            return NO;
+        }
+        if (interstitialMonitor.currentEvent != nil) {
+            return YES;
+        }
+        // The content player starts waiting for the interstitial a moment before the monitor reports it
+        AVPlayer * player = self.player;
+        return !self.interstitialEnded && [player.reasonForWaitingToPlay isEqualToString:AVPlayerWaitingDuringInterstitialEventReason];
+    }
+    return NO;
+}
+
+- (void) interstitialCurrentEventDidChange:(NSNotification *) notification {
+    @try {
+        if (notification.object != self.interstitialEventMonitor) {
+            return;
+        }
+        BOOL playing = NO;
+        if (@available(macOS 12.0, iOS 15.0, tvOS 15.0, *)) {
+            playing = ((AVPlayerInterstitialEventMonitor *) self.interstitialEventMonitor).currentEvent != nil;
+        }
+        self.interstitialEnded = !playing;
+        if (playing) {
+            [YBLog debug:@"AVPlayer interstitial started, buffer and seek detection suspended"];
+            // A buffer or seek that was open when the interstitial started ends here, it must not last the whole break
+            if (self.flags.seeking) {
+                [self fireSeekEnd];
+            }
+            if (self.flags.buffering) {
+                [self fireBufferEnd];
+            }
+        } else {
+            [YBLog debug:@"AVPlayer interstitial ended, buffer and seek detection resumed"];
+            // The content resumes at a different playhead: do not compare it with the one from before the interstitial
+            self.lastPlayhead = 0;
+            [self.monitor skipNextTick];
+            [self firePauseIfPausedAfterInterstitial];
+        }
+    } @catch (NSException *exception) {
+        [YBLog logException:exception];
+    }
+}
+
+- (void) firePauseIfPausedAfterInterstitial {
+    AVPlayer * player = self.player;
+    if (player.rate == 0 && self.flags.joined && !self.flags.paused && ![self isPlayingInterstitial]) {
+        [self firePause];
+    }
+}
+
+- (void) fireBufferBegin:(NSDictionary<NSString *,NSString *> *)params convertFromSeek:(bool)convertFromSeek {
+    if ([self isPlayingInterstitial]) {
+        return;
+    }
+    [super fireBufferBegin:params convertFromSeek:convertFromSeek];
+}
+
+- (void) fireSeekBegin:(NSDictionary<NSString *,NSString *> *)params convertFromBuffer:(bool)convertFromBuffer {
+    if ([self isPlayingInterstitial]) {
+        return;
+    }
+    [super fireSeekBegin:params convertFromBuffer:convertFromBuffer];
 }
 
 - (void) sendError:(NSError *) error {

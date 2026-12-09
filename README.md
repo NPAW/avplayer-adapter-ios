@@ -159,6 +159,10 @@ self.plugin.removeAdsAdapter()
 [self.plugin removeAdsAdapter];
 ```
 
+### HLS Interstitials (SGAI)
+
+When the stream schedules HLS Interstitials (`EXT-X-DATERANGE` with `CLASS="com.apple.hls.interstitial"`, for example server-guided ad insertion), AVPlayer plays them on its own interstitial player. From 6.7.6 `YBAVPlayerAdapter` does not report buffers or seeks of the content while an interstitial is playing, with no change in the integration. It needs iOS 15, tvOS 15 or macOS 12.
+
 ### YBAVPlayerStreamrootAdapter
 
 To install with pods
